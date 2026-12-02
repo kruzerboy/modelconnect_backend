@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { connectDb } from '@/lib/db'
 import { updateCouponSchema } from '@/lib/schemas'
-import { handleApiError } from '@/lib/middleware'
+import { handleApiError, requireAdmin } from '@/lib/middleware'
 import { successResponse, ApiError, ERROR_CODES } from '@/lib/api-response'
 import { parseBody, serialize, objectId } from '@/lib/route-utils'
 
@@ -11,6 +11,7 @@ interface RouteParams {
 
 export async function GET(request: NextRequest, { params }: RouteParams) {
   try {
+    await requireAdmin(request)
     const { id } = await params
     const db = await connectDb()
     const coupon = await db.collection('coupons').findOne({ _id: objectId(id) })
@@ -27,6 +28,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
 export async function PUT(request: NextRequest, { params }: RouteParams) {
   try {
+    await requireAdmin(request)
     const { id } = await params
     const validatedData = await parseBody(request, updateCouponSchema)
 
@@ -56,6 +58,7 @@ export async function PUT(request: NextRequest, { params }: RouteParams) {
 
 export async function DELETE(request: NextRequest, { params }: RouteParams) {
   try {
+    await requireAdmin(request)
     const { id } = await params
     const db = await connectDb()
     const result = await db.collection('coupons').deleteOne({ _id: objectId(id) })

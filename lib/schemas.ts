@@ -233,13 +233,15 @@ export const planSchema = z.object({
   includedPosts: z.number().int().min(0).optional().default(1),
   postLimit: z.number().int().min(0).optional().default(1),
   maxTalentsPerPost: z.number().int().min(0).optional().default(2),
-  targetAudience: z.enum(['all', 'model', 'camera', 'drone', 'editor', 'developer', 'influencer', 'business']).default('all'),
+  targetAudience: z.enum(['all', 'talent', 'model', 'camera', 'drone', 'editor', 'developer', 'influencer', 'business']).default('all'),
   tagline: z.string().max(300).optional().default(''),
   features: z.array(z.string()).default([]),
   badge: z.string().max(50).optional().default(''),
   highlight: z.boolean().default(false),
   active: z.boolean().default(true),
   displayOrder: z.number().int().default(0),
+  validityDays: z.number().int().min(1).optional().default(30),
+  appleProductId: z.string().max(120).optional().default(''),
 })
 
 export const updatePlanSchema = planSchema.partial()
@@ -252,11 +254,13 @@ export const couponSchema = z.object({
   discountValue: z.number().min(0, 'Discount value must be non-negative'),
   maxDiscountCap: z.number().min(0).optional().default(0),
   minOrderAmount: z.number().min(0).optional().default(0),
+  applicableRole: z.enum(['all', 'business', 'talent']).optional().default('all'),
   applicablePlans: z.array(z.string()).optional().default(['all']),
   totalUsageLimit: z.number().int().min(1).default(100),
   perUserLimit: z.number().int().min(1).default(1),
   expiresAt: z.string().optional().nullable(),
   active: z.boolean().default(true),
+  isPublic: z.boolean().optional().default(false),
 })
 
 export const updateCouponSchema = couponSchema.partial()
@@ -266,6 +270,7 @@ export const validateCouponSchema = z.object({
   amount: z.number().min(0, 'Amount must be non-negative'),
   planCode: z.string().optional(),
   userId: z.string().optional(),
+  userRole: z.string().optional(),
 })
 
 export const checkoutPlanSchema = z.object({

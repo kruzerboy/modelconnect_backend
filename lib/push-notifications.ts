@@ -170,6 +170,7 @@ export async function sendRolePushNotification(payload: PushNotificationPayload)
           body: notifBody,
         },
         data: {
+          type: 'new_opportunity',
           opportunityId: String(payload.opportunityId),
           targetRole,
           click_action: 'FLUTTER_NOTIFICATION_CLICK',

@@ -4,12 +4,7 @@ import { connectDb } from '@/lib/db'
 import { requireAuth, handleApiError } from '@/lib/middleware'
 import { successResponse, ApiError, ERROR_CODES } from '@/lib/api-response'
 import { objectId } from '@/lib/route-utils'
-
-const DEFAULT_PLANS = [
-  { name: 'Starter Casting', code: 'starter', price: 999, includedPosts: 1, validityDays: 30 },
-  { name: 'Production Pack', code: 'production_pack', price: 2499, includedPosts: 3, validityDays: 60 },
-  { name: 'Agency Pro Desk', code: 'agency_pro', price: 6999, includedPosts: 10, validityDays: 90 },
-]
+import { validateAndCalculateCoupon, redeemCoupon } from '@/lib/coupons'
 
 export async function POST(request: NextRequest) {
   try {
@@ -27,7 +22,29 @@ export async function POST(request: NextRequest) {
       throw new ApiError(ERROR_CODES.VALIDATION_ERROR, 400, 'planCode is required')
     }
 
-    const keySecret = process.env.RAZORPAY_KEY_SECRET || 'rzp_secret_demo'
+    const isProd = process.env.NODE_ENV === 'production'
+    const keySecret = process.env.RAZORPAY_KEY_SECRET || (isProd ? '' : 'rzp_secret_demo')
+
+    if (isProd) {
+      if (!keySecret || keySecret.includes('demo')) {
+        return NextResponse.json(
+          { success: false, message: 'Razorpay verification key is not configured on the server.' },
+          { status: 503 }
+        )
+      }
+      if (
+        !razorpayOrderId ||
+        !razorpayPaymentId ||
+        !razorpaySignature ||
+        razorpaySignature === 'simulated_test_sig' ||
+        razorpayPaymentId.startsWith('pay_test_')
+      ) {
+        return NextResponse.json(
+          { success: false, message: 'Valid Razorpay payment signature is required in production.' },
+          { status: 400 }
+        )
+      }
+    }
 
     // Verify signature if not simulated test ID
     if (
@@ -53,57 +70,53 @@ export async function POST(request: NextRequest) {
 
     const db = await connectDb()
 
-    // 1. Locate Plan
-    let plan: any = await db.collection('plans').findOne({
-      code: planCode.toLowerCase(),
-      active: true,
-    })
-
-    if (!plan) {
-      const fallback = DEFAULT_PLANS.find(
-        (p) => p.code.toLowerCase() === planCode.toLowerCase()
-      )
-      if (fallback) {
-        plan = fallback
-      } else {
-        throw new ApiError(ERROR_CODES.NOT_FOUND, 404, 'Selected plan not found')
+    if (razorpayPaymentId) {
+      const existingSub: any = await db.collection('subscriptions').findOne({
+        $or: [{ razorpayPaymentId }, { paymentTransactionId: razorpayPaymentId }],
+      })
+      if (existingSub) {
+        return NextResponse.json(
+          successResponse({
+            subscriptionId: existingSub._id.toString(),
+            planName: existingSub.planName,
+            planCode: existingSub.planCode,
+            postsAdded: existingSub.includedPosts || 0,
+            finalAmount: existingSub.finalPayable ?? 0,
+            discountApplied: existingSub.discountAmount ?? 0,
+            expiresAt: existingSub.expiresAt
+              ? new Date(existingSub.expiresAt).toISOString()
+              : undefined,
+            alreadyProcessed: true,
+            message: 'Payment already verified and plan activated.',
+          }),
+          { status: 200 }
+        )
       }
     }
 
-    // 2. Validate & Update Coupon if used
+    // 1. Locate Plan from MongoDB
+    const plan: any = await db.collection('plans').findOne({
+      code: planCode.toLowerCase(),
+      active: { $ne: false },
+    })
+
+    if (!plan) {
+      throw new ApiError(ERROR_CODES.NOT_FOUND, 404, 'Selected plan not found')
+    }
+
+    // 2. Validate Coupon if used (after idempotency check)
     let validatedCoupon = null
     let discountAmount = 0
     if (couponCode && couponCode.trim().length > 0) {
-      const cleanCoupon = couponCode.trim().toUpperCase()
-      const coupon = await db.collection('coupons').findOne({
-        code: cleanCoupon,
-        active: true,
+      const couponResult = await validateAndCalculateCoupon(db, {
+        code: couponCode,
+        amount: plan.price,
+        planCodes: [plan.code],
+        userId: auth.userId,
+        userRole: auth.role,
       })
-
-      if (coupon) {
-        if (coupon.discountType === 'free_pass') {
-          discountAmount = plan.price
-        } else if (coupon.discountType === 'percentage') {
-          discountAmount = (plan.price * coupon.discountValue) / 100
-          if (coupon.maxDiscountCap && coupon.maxDiscountCap > 0) {
-            discountAmount = Math.min(discountAmount, coupon.maxDiscountCap)
-          }
-        } else if (coupon.discountType === 'flat') {
-          discountAmount = Math.min(coupon.discountValue, plan.price)
-        }
-        discountAmount = Math.round(discountAmount)
-        validatedCoupon = coupon
-
-        // Record coupon usage
-        await db.collection('coupons').updateOne(
-          { _id: coupon._id },
-          {
-            $inc: { usedCount: 1 },
-            $push: { usedByUsers: auth.userId as any },
-            $set: { updatedAt: new Date() },
-          }
-        )
-      }
+      discountAmount = couponResult.discountAmount
+      validatedCoupon = couponResult.coupon
     }
 
     const finalPayable = Math.max(0, plan.price - discountAmount)
@@ -135,6 +148,10 @@ export async function POST(request: NextRequest) {
     }
 
     const subResult = await db.collection('subscriptions').insertOne(subscription)
+
+    if (validatedCoupon) {
+      await redeemCoupon(db, validatedCoupon._id, auth.userId)
+    }
 
     // 4. Update user profile with post quota & active plan
     await db.collection('users').updateOne(

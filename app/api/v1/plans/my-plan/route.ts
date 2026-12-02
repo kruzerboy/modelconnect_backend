@@ -35,24 +35,36 @@ export async function GET(request: NextRequest) {
         ? user.availableOpportunityPosts
         : (isBusiness ? 1 : 0)
 
-    const defaultPlanName = isBusiness
-      ? (availablePosts > 0 ? 'Early Launch Free Trial' : 'No Active Plan')
-      : (user?.isSubscribed ? 'Model Pro Creator' : 'Talent Standard Access')
+    const defaultPlanName = sub?.planName
+      ? String(sub.planName)
+      : (isBusiness
+          ? (availablePosts > 0 ? 'Starter Trial Access' : 'No Active Plan')
+          : (user?.isSubscribed ? 'Active Pro Membership' : 'Standard Access'))
 
-    const defaultPlanCode = isBusiness
-      ? (availablePosts > 0 ? 'starter_trial' : 'none')
-      : (user?.isSubscribed ? 'model_pro' : 'talent_free')
+    const defaultPlanCode = sub?.planCode
+      ? String(sub.planCode)
+      : (isBusiness
+          ? (availablePosts > 0 ? 'starter_trial' : 'none')
+          : (user?.isSubscribed ? 'pro_member' : 'standard'))
+
+    const now = new Date()
+    const planValidUntilDate = user?.planValidUntil ? new Date(user.planValidUntil) : null
+    const isPlanUnexpired = !planValidUntilDate || planValidUntilDate > now
+    const effectiveIsSubscribed = Boolean(user?.isSubscribed) && isPlanUnexpired
 
     return NextResponse.json(
       successResponse({
-        isSubscribed: Boolean(user?.isSubscribed),
+        isSubscribed: effectiveIsSubscribed,
         userRole: user?.role || (isBusiness ? 'business' : 'model'),
         currentPlan: user?.currentPlan || defaultPlanCode,
         currentPlanName: user?.currentPlanName || defaultPlanName,
         availableOpportunityPosts: availablePosts,
-        availableApplications: user?.availableApplications !== undefined ? user.availableApplications : (user?.isSubscribed ? 999 : 10),
+        availableApplications:
+          user?.availableApplications !== undefined
+            ? user.availableApplications
+            : (effectiveIsSubscribed ? 999 : 10),
         totalOpportunitiesPosted: postedCount,
-        planValidUntil: user?.planValidUntil ? new Date(user.planValidUntil).toISOString() : null,
+        planValidUntil: planValidUntilDate ? planValidUntilDate.toISOString() : null,
         latestSubscription: sub ? serialize(sub) : null,
       })
     )

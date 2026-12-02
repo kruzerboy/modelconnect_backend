@@ -4,12 +4,7 @@ import { connectDb } from '@/lib/db'
 import { requireAuth, handleApiError } from '@/lib/middleware'
 import { successResponse, ApiError, ERROR_CODES } from '@/lib/api-response'
 import { serialize, objectId } from '@/lib/route-utils'
-
-const PRICING_TIERS: Record<number, number> = {
-  7: 999,
-  14: 1799,
-  30: 2999,
-}
+import { getSpotlightPlanCodes, validateAndCalculateCoupon, redeemCoupon } from '@/lib/coupons'
 
 export async function POST(request: NextRequest) {
   try {
@@ -23,15 +18,32 @@ export async function POST(request: NextRequest) {
       durationDays,
       pitchNotes,
       badgeRequested,
+      couponCode,
     } = body
 
-    const keySecret = process.env.RAZORPAY_KEY_SECRET || 'rzp_secret_demo'
+    const keySecret = process.env.RAZORPAY_KEY_SECRET || ''
+    const isProd = process.env.NODE_ENV === 'production'
 
     const isSimulatedOrApple =
       razorpaySignature === 'apple_iap_verified' ||
-      razorpaySignature === 'simulated_sig' ||
+      (!isProd && razorpaySignature === 'simulated_sig') ||
       razorpayPaymentId?.startsWith('pay_apple_') ||
-      razorpayPaymentId?.startsWith('pay_sim_')
+      (!isProd && razorpayPaymentId?.startsWith('pay_sim_'))
+
+    if (isProd && !isSimulatedOrApple) {
+      if (!keySecret || keySecret.includes('demo')) {
+        return NextResponse.json(
+          { success: false, message: 'Razorpay verification key is not configured on the server.' },
+          { status: 503 }
+        )
+      }
+      if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
+        return NextResponse.json(
+          { success: false, message: 'Valid Razorpay payment signature is required in production.' },
+          { status: 400 }
+        )
+      }
+    }
 
     // Verify signature if live key is configured and not an Apple IAP / simulated bypass
     if (
@@ -56,23 +68,63 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    const duration = Number(durationDays) || 14
+    const duration = Number(durationDays)
+    if (!duration || duration <= 0) {
+      throw new ApiError(ERROR_CODES.VALIDATION_ERROR, 400, 'durationDays is required')
+    }
+
     const db = await connectDb()
+    const appsCollection = db.collection('featuredApplications')
+    const featuredCollection = db.collection('featuredProfiles')
+
+    if (razorpayPaymentId) {
+      const existingApp: any = await appsCollection.findOne({
+        transactionId: razorpayPaymentId,
+      })
+      if (existingApp) {
+        return NextResponse.json({
+          success: true,
+          alreadyProcessed: true,
+          message: 'Payment verified and profile featured status activated.',
+          applicationId: existingApp._id.toString(),
+        })
+      }
+    }
+
     const dynamicPlan = await db.collection('spotlightPlans').findOne({
       durationDays: duration,
       active: { $ne: false },
     })
-    const amountPaid = dynamicPlan?.price ?? (PRICING_TIERS[duration] || 1799)
-    const expiryDate = new Date(Date.now() + duration * 24 * 60 * 60 * 1000)
+    if (!dynamicPlan || dynamicPlan.price == null) {
+      throw new ApiError(ERROR_CODES.NOT_FOUND, 404, 'Selected spotlight plan not found or inactive')
+    }
 
-    const appsCollection = db.collection('featuredApplications')
-    const featuredCollection = db.collection('featuredProfiles')
+    const basePrice = Number(dynamicPlan.price)
+    let discountAmount = 0
+    let validatedCoupon = null
+    if (typeof couponCode === 'string' && couponCode.trim().length > 0) {
+      const couponResult = await validateAndCalculateCoupon(db, {
+        code: couponCode,
+        amount: basePrice,
+        planCodes: getSpotlightPlanCodes(dynamicPlan, duration),
+        userId: auth.userId,
+        userRole: auth.role,
+      })
+      discountAmount = couponResult.discountAmount
+      validatedCoupon = couponResult.coupon
+    }
+
+    const amountPaid = Math.max(0, basePrice - discountAmount)
+    const expiryDate = new Date(Date.now() + duration * 24 * 60 * 60 * 1000)
 
     const appDoc = {
       userId: auth.userId,
       discipline: discipline || 'model',
       durationDays: duration,
+      basePrice,
+      discountAmount,
       amountPaid,
+      couponCode: validatedCoupon?.code || null,
       paymentMethod: 'razorpay',
       razorpayOrderId,
       razorpayPaymentId,
@@ -87,6 +139,10 @@ export async function POST(request: NextRequest) {
     }
 
     const result = await appsCollection.insertOne(appDoc)
+
+    if (validatedCoupon) {
+      await redeemCoupon(db, validatedCoupon._id, auth.userId)
+    }
 
     // Immediately activate profile in featuredProfiles spotlight carousel
     await featuredCollection.findOneAndUpdate(

@@ -2,12 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { connectDb } from '@/lib/db'
 import { requireAuth, handleApiError } from '@/lib/middleware'
 import { successResponse, ApiError, ERROR_CODES } from '@/lib/api-response'
-
-const DEFAULT_PLANS = [
-  { name: 'Starter Casting', code: 'starter', price: 999, includedPosts: 1 },
-  { name: 'Production Pack', code: 'production_pack', price: 2499, includedPosts: 3 },
-  { name: 'Agency Pro Desk', code: 'agency_pro', price: 6999, includedPosts: 10 },
-]
+import { validateAndCalculateCoupon } from '@/lib/coupons'
 
 export async function POST(request: NextRequest) {
   try {
@@ -21,21 +16,14 @@ export async function POST(request: NextRequest) {
 
     const db = await connectDb()
 
-    // 1. Locate Plan
-    let plan: any = await db.collection('plans').findOne({
+    // 1. Locate Plan from MongoDB
+    const plan: any = await db.collection('plans').findOne({
       code: planCode.toLowerCase(),
-      active: true,
+      active: { $ne: false },
     })
 
     if (!plan) {
-      const fallback = DEFAULT_PLANS.find(
-        (p) => p.code.toLowerCase() === planCode.toLowerCase()
-      )
-      if (fallback) {
-        plan = fallback
-      } else {
-        throw new ApiError(ERROR_CODES.NOT_FOUND, 404, 'Selected plan not found or inactive')
-      }
+      throw new ApiError(ERROR_CODES.NOT_FOUND, 404, 'Selected plan not found or inactive')
     }
 
     const basePrice = plan.price
@@ -44,26 +32,15 @@ export async function POST(request: NextRequest) {
 
     // 2. Validate Coupon if provided
     if (couponCode && couponCode.trim().length > 0) {
-      const cleanCoupon = couponCode.trim().toUpperCase()
-      const coupon = await db.collection('coupons').findOne({
-        code: cleanCoupon,
-        active: true,
+      const couponResult = await validateAndCalculateCoupon(db, {
+        code: couponCode,
+        amount: basePrice,
+        planCodes: [plan.code],
+        userId: auth.userId,
+        userRole: auth.role,
       })
-
-      if (coupon && (!coupon.expiresAt || new Date(coupon.expiresAt) >= new Date())) {
-        if (coupon.discountType === 'free_pass') {
-          discountAmount = basePrice
-        } else if (coupon.discountType === 'percentage') {
-          discountAmount = (basePrice * coupon.discountValue) / 100
-          if (coupon.maxDiscountCap && coupon.maxDiscountCap > 0) {
-            discountAmount = Math.min(discountAmount, coupon.maxDiscountCap)
-          }
-        } else if (coupon.discountType === 'flat') {
-          discountAmount = Math.min(coupon.discountValue, basePrice)
-        }
-        discountAmount = Math.round(discountAmount)
-        validatedCoupon = coupon
-      }
+      discountAmount = couponResult.discountAmount
+      validatedCoupon = couponResult.coupon
     }
 
     const finalPayable = Math.max(0, basePrice - discountAmount)
@@ -83,19 +60,28 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    // 4. Razorpay Credentials (Test keys from ENV or fallback test sandbox)
-    const keyId = process.env.RAZORPAY_KEY_ID || 'rzp_test_bookshoot_demo'
-    const keySecret = process.env.RAZORPAY_KEY_SECRET || 'rzp_secret_demo'
+    // 4. Razorpay Credentials (Test keys from ENV or fallback test sandbox in non-prod)
+    const isProd = process.env.NODE_ENV === 'production'
+    const keyId = process.env.RAZORPAY_KEY_ID || (isProd ? '' : 'rzp_test_bookshoot_demo')
+    const keySecret = process.env.RAZORPAY_KEY_SECRET || (isProd ? '' : 'rzp_secret_demo')
     const amountInPaise = finalPayable * 100
 
-    let razorpayOrderId = `order_test_${Date.now()}`
+    const isLiveKey =
+      Boolean(process.env.RAZORPAY_KEY_ID) &&
+      Boolean(process.env.RAZORPAY_KEY_SECRET) &&
+      !process.env.RAZORPAY_KEY_ID!.includes('demo')
+
+    if (isProd && !isLiveKey) {
+      return NextResponse.json(
+        { success: false, message: 'Payment gateway is not configured on the server.' },
+        { status: 503 }
+      )
+    }
+
+    let razorpayOrderId = isProd ? '' : `order_test_${Date.now()}`
 
     // Attempt live Razorpay API order creation if configured
-    if (
-      process.env.RAZORPAY_KEY_ID &&
-      process.env.RAZORPAY_KEY_SECRET &&
-      !process.env.RAZORPAY_KEY_ID.includes('demo')
-    ) {
+    if (isLiveKey) {
       try {
         const authHeader = Buffer.from(`${keyId}:${keySecret}`).toString('base64')
         const rzpRes = await fetch('https://api.razorpay.com/v1/orders', {
@@ -122,9 +108,21 @@ export async function POST(request: NextRequest) {
         } else {
           const errData = await rzpRes.text()
           console.warn('[Razorpay Order Fallback]', errData)
+          if (isProd) {
+            return NextResponse.json(
+              { success: false, message: 'Unable to create Razorpay order right now. Please try again.' },
+              { status: 503 }
+            )
+          }
         }
       } catch (err) {
         console.warn('[Razorpay API Network]', err)
+        if (isProd) {
+          return NextResponse.json(
+            { success: false, message: 'Payment gateway network error. Please try again.' },
+            { status: 503 }
+          )
+        }
       }
     }
 

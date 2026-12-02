@@ -6,12 +6,8 @@ import { ObjectId } from 'mongodb'
  * RevenueCat Webhook Handler
  * Endpoint: POST /api/v1/webhooks/revenuecat
  *
- * Automatically handles:
- * - TEST: RevenueCat dashboard test ping
- * - INITIAL_PURCHASE: New iOS subscription purchased
- * - RENEWAL: Subscription renewed
- * - CANCELLATION: Subscription cancelled (still active until period end)
- * - EXPIRATION: Subscription ended
+ * Dynamically maps purchased Apple product IDs against MongoDB `plans`
+ * (or `spotlightPlans`) and enforces event idempotency.
  */
 export async function POST(request: NextRequest) {
   try {
@@ -41,8 +37,9 @@ export async function POST(request: NextRequest) {
     }
 
     const { event } = body
-    const eventType = event.type
-    const appUserId = event.app_user_id
+    const eventType = String(event.type || '')
+    const appUserId = String(event.app_user_id || '').trim()
+    const eventId = event.id ? String(event.id) : ''
 
     console.log(`[RevenueCat Webhook] Received event: ${eventType} for user: ${appUserId}`)
 
@@ -60,6 +57,19 @@ export async function POST(request: NextRequest) {
 
     const db = await connectDb()
 
+    // Idempotency guard for duplicate webhook deliveries
+    if (eventId) {
+      const duplicateSub = await db
+        .collection('subscriptions')
+        .findOne({ revenueCatEventId: eventId })
+      const duplicateFeat = await db
+        .collection('featuredApplications')
+        .findOne({ revenueCatEventId: eventId })
+      if (duplicateSub || duplicateFeat) {
+        return NextResponse.json({ received: true, duplicate: true })
+      }
+    }
+
     // 3. Find User
     let userQuery: any = {}
     if (ObjectId.isValid(appUserId)) {
@@ -69,6 +79,7 @@ export async function POST(request: NextRequest) {
         $or: [
           { email: appUserId.toLowerCase() },
           { phone: appUserId },
+          { phoneNumber: appUserId },
         ],
       }
     }
@@ -76,19 +87,35 @@ export async function POST(request: NextRequest) {
     const user = await db.collection('users').findOne(userQuery)
     if (!user) {
       console.warn(`[RevenueCat Webhook] User not found for app_user_id: ${appUserId}`)
-      // Return 200 so RevenueCat doesn't keep retrying indefinitely for an untracked anonymous ID
       return NextResponse.json({ received: true, warning: 'User not found' })
     }
 
+    const userIdStr = user._id.toString()
     const now = new Date()
+    const productId = String(event.product_id || '').trim()
+    const normalizedProd = productId.toLowerCase()
+
+    // Dynamic lookup in MongoDB `plans` collection
+    const dbPlan = productId
+      ? await db.collection('plans').findOne({
+          $or: [
+            { appleProductId: productId },
+            { code: normalizedProd },
+          ],
+        })
+      : null
+
+    const validityDays = Number(dbPlan?.validityDays || 30)
     const expiresAt = event.expiration_at_ms
       ? new Date(event.expiration_at_ms)
-      : new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000)
+      : new Date(now.getTime() + validityDays * 24 * 60 * 60 * 1000)
 
-    const productId = event.product_id || 'bookshoot_bussiness_pro_monthly'
-    const planName = productId.includes('model') ? 'Model Pro' : 'Business Pro'
+    const resolvedPlanCode = dbPlan?.code || productId || 'subscription'
+    const resolvedPlanName =
+      dbPlan?.name ||
+      (user.role === 'business' ? 'Studio Pro Plan' : 'Talent Pro Plan')
 
-    // 4. Handle Subscription Lifecycle Events
+    // 4. Handle Subscription / Purchase Lifecycle Events
     if (
       eventType === 'INITIAL_PURCHASE' ||
       eventType === 'RENEWAL' ||
@@ -96,8 +123,38 @@ export async function POST(request: NextRequest) {
       eventType === 'NON_RENEWING_PURCHASE' ||
       eventType === 'PRODUCT_CHANGE'
     ) {
-      // Upgrade User & Add Post Quota
-      const postsToAdd = eventType === 'INITIAL_PURCHASE' ? 3 : 0
+      const txnId = event.transaction_id ? String(event.transaction_id) : ''
+
+      // Check if this Apple transaction was already credited by client checkout call
+      if (txnId) {
+        const existingTx = await db.collection('subscriptions').findOne({
+          paymentTransactionId: txnId,
+        })
+        if (existingTx) {
+          await db.collection('subscriptions').updateOne(
+            { _id: existingTx._id },
+            {
+              $set: {
+                revenueCatEventId: eventId || existingTx.revenueCatEventId,
+                originalTransactionId: event.original_transaction_id,
+                expiresAt,
+                updatedAt: now,
+              },
+            }
+          )
+          return NextResponse.json({
+            received: true,
+            eventType,
+            userId: userIdStr,
+            alreadyCredited: true,
+          })
+        }
+      }
+
+      const postsToAdd =
+        eventType === 'INITIAL_PURCHASE' || eventType === 'NON_RENEWING_PURCHASE'
+          ? Number(dbPlan?.includedPosts ?? dbPlan?.postLimit ?? 0)
+          : 0
 
       await db.collection('users').updateOne(
         { _id: user._id },
@@ -107,26 +164,26 @@ export async function POST(request: NextRequest) {
             : {}),
           $set: {
             isSubscribed: true,
-            currentPlan: productId,
-            currentPlanName: planName,
+            currentPlan: resolvedPlanCode,
+            currentPlanName: resolvedPlanName,
             planValidUntil: expiresAt,
             updatedAt: now,
           },
         }
       )
 
-      // Record in Subscriptions collection
       await db.collection('subscriptions').insertOne({
-        userId: user._id.toString(),
+        userId: userIdStr,
         userRole: user.role || 'owner',
-        planCode: productId,
-        planName,
-        basePrice: event.price_in_purchased_currency || 0,
+        planCode: resolvedPlanCode,
+        planName: resolvedPlanName,
+        basePrice: Number(event.price_in_purchased_currency || dbPlan?.price || 0),
         currency: event.currency || 'INR',
+        includedPosts: Number(dbPlan?.includedPosts ?? dbPlan?.postLimit ?? 0),
         paymentMethod: 'apple_iap',
-        paymentTransactionId: event.transaction_id || `RC_${Date.now()}`,
+        paymentTransactionId: txnId || `RC_${Date.now()}`,
         originalTransactionId: event.original_transaction_id,
-        revenueCatEventId: event.id,
+        revenueCatEventId: eventId || undefined,
         status: 'active',
         store: event.store || 'APP_STORE',
         environment: event.environment || 'SANDBOX',
@@ -136,9 +193,10 @@ export async function POST(request: NextRequest) {
         updatedAt: now,
       })
 
-      console.log(`[RevenueCat Webhook] Successfully activated subscription for user ${user._id}`)
+      console.log(
+        `[RevenueCat Webhook] Activated "${resolvedPlanCode}" for user ${userIdStr}`
+      )
     } else if (eventType === 'EXPIRATION') {
-      // Mark as expired
       await db.collection('users').updateOne(
         { _id: user._id },
         {
@@ -150,7 +208,7 @@ export async function POST(request: NextRequest) {
       )
 
       await db.collection('subscriptions').updateMany(
-        { userId: user._id.toString(), status: 'active' },
+        { userId: userIdStr, status: 'active' },
         {
           $set: {
             status: 'expired',
@@ -159,16 +217,17 @@ export async function POST(request: NextRequest) {
         }
       )
 
-      console.log(`[RevenueCat Webhook] Subscription expired for user ${user._id}`)
+      console.log(`[RevenueCat Webhook] Subscription expired for user ${userIdStr}`)
     } else if (eventType === 'CANCELLATION') {
-      // User turned off auto-renew; still active until expiresAt
-      console.log(`[RevenueCat Webhook] User ${user._id} cancelled auto-renewal. Access valid until ${expiresAt}`)
+      console.log(
+        `[RevenueCat Webhook] User ${userIdStr} cancelled auto-renewal. Access valid until ${expiresAt}`
+      )
     }
 
     return NextResponse.json({
       received: true,
       eventType,
-      userId: user._id.toString(),
+      userId: userIdStr,
     })
   } catch (error: any) {
     console.error('[RevenueCat Webhook] Internal Error:', error)
@@ -178,4 +237,3 @@ export async function POST(request: NextRequest) {
     )
   }
 }
-

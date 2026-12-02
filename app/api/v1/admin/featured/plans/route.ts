@@ -4,7 +4,6 @@ import { handleApiError, requireAdmin } from '@/lib/middleware'
 import { successResponse, ApiError, ERROR_CODES } from '@/lib/api-response'
 import { serialize } from '@/lib/route-utils'
 import { ObjectId } from 'mongodb'
-import { DEFAULT_SPOTLIGHT_PLANS } from '@/lib/spotlight-defaults'
 
 export async function GET(request: NextRequest) {
   try {
@@ -12,30 +11,13 @@ export async function GET(request: NextRequest) {
     const db = await connectDb()
     const collection = db.collection('spotlightPlans')
 
-    // Seed defaults if empty
-    const count = await collection.countDocuments()
-    if (count === 0) {
-      const now = new Date()
-      for (const plan of DEFAULT_SPOTLIGHT_PLANS) {
-        await collection.updateOne(
-          { durationDays: plan.durationDays },
-          { $setOnInsert: { ...plan, createdAt: now, updatedAt: now } },
-          { upsert: true }
-        )
-      }
-    } else {
-      await collection.updateOne({ durationDays: 7, price: 29 }, { $set: { price: 999 } })
-      await collection.updateOne({ durationDays: 14, price: { $in: [29, 49] } }, { $set: { price: 1799 } })
-      await collection.updateOne({ durationDays: 30, price: 99 }, { $set: { price: 2999 } })
-    }
-
     const plans = await collection
       .find({})
       .sort({ displayOrder: 1, durationDays: 1 })
       .toArray()
 
     return NextResponse.json(
-      successResponse(serialize(plans.length > 0 ? plans : DEFAULT_SPOTLIGHT_PLANS))
+      successResponse(serialize(plans))
     )
   } catch (error) {
     return handleApiError(error)
@@ -63,11 +45,15 @@ export async function POST(request: NextRequest) {
     const planDoc = {
       durationDays,
       price,
+      code: body.code
+        ? String(body.code).toLowerCase().trim()
+        : `spotlight_${durationDays}_days`,
       title: body.title || `${durationDays} Days Spotlight`,
       description:
         body.description ||
         `Featured on the home feed spotlight carousel for ${durationDays} days`,
       badge: body.badge || '',
+      appleProductId: body.appleProductId ? String(body.appleProductId).trim() : '',
       highlight: body.highlight === true,
       active: body.active !== false,
       displayOrder: Number(body.displayOrder) || 1,
@@ -109,11 +95,15 @@ export async function PUT(request: NextRequest) {
     const collection = db.collection('spotlightPlans')
 
     const updateFields: Record<string, unknown> = { updatedAt: new Date() }
+    if (body.code !== undefined)
+      updateFields.code = String(body.code).toLowerCase().trim()
     if (body.price !== undefined) updateFields.price = Number(body.price)
     if (body.title !== undefined) updateFields.title = String(body.title).trim()
     if (body.description !== undefined)
       updateFields.description = String(body.description).trim()
     if (body.badge !== undefined) updateFields.badge = String(body.badge).trim()
+    if (body.appleProductId !== undefined)
+      updateFields.appleProductId = String(body.appleProductId).trim()
     if (body.highlight !== undefined) updateFields.highlight = Boolean(body.highlight)
     if (body.active !== undefined) updateFields.active = Boolean(body.active)
     if (body.displayOrder !== undefined)

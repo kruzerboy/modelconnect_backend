@@ -4,33 +4,8 @@ import { requireAuth, handleApiError } from '@/lib/middleware'
 import { checkoutPlanSchema } from '@/lib/schemas'
 import { successResponse, ApiError, ERROR_CODES } from '@/lib/api-response'
 import { parseBody, objectId } from '@/lib/route-utils'
-
-const DEFAULT_PLANS = [
-  {
-    name: 'Starter Casting',
-    code: 'starter',
-    price: 999,
-    includedPosts: 1,
-    maxTalentsPerPost: 2,
-    validityDays: 30,
-  },
-  {
-    name: 'Production Pack',
-    code: 'production_pack',
-    price: 2499,
-    includedPosts: 3,
-    maxTalentsPerPost: 4,
-    validityDays: 60,
-  },
-  {
-    name: 'Agency Pro Desk',
-    code: 'agency_pro',
-    price: 6999,
-    includedPosts: 10,
-    maxTalentsPerPost: 10,
-    validityDays: 90,
-  },
-]
+import { verifyRevenueCatPurchase } from '@/lib/revenuecat'
+import { validateAndCalculateCoupon, redeemCoupon } from '@/lib/coupons'
 
 export async function POST(request: NextRequest) {
   try {
@@ -40,21 +15,14 @@ export async function POST(request: NextRequest) {
 
     const db = await connectDb()
 
-    // 1. Locate Plan
-    let plan: any = await db.collection('plans').findOne({
+    // 1. Locate Plan from MongoDB
+    const plan: any = await db.collection('plans').findOne({
       code: planCode.toLowerCase(),
-      active: true,
+      active: { $ne: false },
     })
 
     if (!plan) {
-      const fallback = DEFAULT_PLANS.find(
-        (p) => p.code.toLowerCase() === planCode.toLowerCase()
-      )
-      if (fallback) {
-        plan = fallback
-      } else {
-        throw new ApiError(ERROR_CODES.NOT_FOUND, 404, 'Selected plan not found or inactive')
-      }
+      throw new ApiError(ERROR_CODES.NOT_FOUND, 404, 'Selected plan not found or inactive')
     }
 
     const basePrice = plan.price
@@ -63,78 +31,81 @@ export async function POST(request: NextRequest) {
 
     // 2. Validate Coupon if provided
     if (couponCode && couponCode.trim().length > 0) {
-      const cleanCoupon = couponCode.trim().toUpperCase()
-      const coupon = await db.collection('coupons').findOne({
-        code: cleanCoupon,
-        active: true,
+      const couponResult = await validateAndCalculateCoupon(db, {
+        code: couponCode,
+        amount: basePrice,
+        planCodes: [plan.code],
+        userId: auth.userId,
+        userRole: auth.role,
       })
-
-      if (!coupon) {
-        throw new ApiError(ERROR_CODES.NOT_FOUND, 404, 'Invalid or expired promo code')
-      }
-
-      if (coupon.expiresAt && new Date(coupon.expiresAt) < new Date()) {
-        throw new ApiError(ERROR_CODES.VALIDATION_ERROR, 400, 'This promo code has expired')
-      }
-
-      const usedCount = coupon.usedCount || 0
-      if (coupon.totalUsageLimit && usedCount >= coupon.totalUsageLimit) {
-        throw new ApiError(
-          ERROR_CODES.VALIDATION_ERROR,
-          400,
-          'This promo code has reached its maximum redemption limit'
-        )
-      }
-
-      if (
-        Array.isArray(coupon.usedByUsers) &&
-        coupon.usedByUsers.includes(auth.userId)
-      ) {
-        throw new ApiError(
-          ERROR_CODES.VALIDATION_ERROR,
-          400,
-          'You have already redeemed this promotional offer'
-        )
-      }
-
-      if (coupon.minOrderAmount && basePrice < coupon.minOrderAmount) {
-        throw new ApiError(
-          ERROR_CODES.VALIDATION_ERROR,
-          400,
-          `This promo code requires a minimum order amount of ₹${coupon.minOrderAmount}`
-        )
-      }
-
-      if (
-        Array.isArray(coupon.applicablePlans) &&
-        !coupon.applicablePlans.includes('all') &&
-        !coupon.applicablePlans.includes(plan.code)
-      ) {
-        throw new ApiError(
-          ERROR_CODES.VALIDATION_ERROR,
-          400,
-          'This promo code is not applicable to the selected plan'
-        )
-      }
-
-      // Calculate discount
-      if (coupon.discountType === 'free_pass') {
-        discountAmount = basePrice
-      } else if (coupon.discountType === 'percentage') {
-        discountAmount = (basePrice * coupon.discountValue) / 100
-        if (coupon.maxDiscountCap && coupon.maxDiscountCap > 0) {
-          discountAmount = Math.min(discountAmount, coupon.maxDiscountCap)
-        }
-      } else if (coupon.discountType === 'flat') {
-        discountAmount = Math.min(coupon.discountValue, basePrice)
-      }
-
-      discountAmount = Math.round(discountAmount)
-      validatedCoupon = coupon
+      discountAmount = couponResult.discountAmount
+      validatedCoupon = couponResult.coupon
     }
 
     const finalPayable = Math.max(0, basePrice - discountAmount)
     const validityDays = plan.validityDays || 30
+
+    if (finalPayable > 0 && paymentMethod !== 'apple_iap' && paymentMethod !== 'apple_iap_restore') {
+      return NextResponse.json(
+        { success: false, message: 'Paid plans must be completed via verified payment gateway.' },
+        { status: 402 }
+      )
+    }
+
+    if (
+      process.env.NODE_ENV === 'production' &&
+      typeof paymentTransactionId === 'string' &&
+      paymentTransactionId.startsWith('apple_iap_sim_')
+    ) {
+      return NextResponse.json(
+        { success: false, message: 'Simulated Apple IAP transactions are not allowed in production.' },
+        { status: 400 }
+      )
+    }
+
+    const isAppleMethod =
+      paymentMethod === 'apple_iap' || paymentMethod === 'apple_iap_restore'
+    const isSimulatedApple =
+      typeof paymentTransactionId === 'string' &&
+      paymentTransactionId.startsWith('apple_iap_sim_')
+
+    if (isAppleMethod && !isSimulatedApple) {
+      const rcCheck = await verifyRevenueCatPurchase(
+        auth.userId,
+        [plan.appleProductId, plan.code].filter((v): v is string => Boolean(v)),
+        { allowSubscription: true, allowNonSubscription: true }
+      )
+      if (!rcCheck.verified) {
+        return NextResponse.json(
+          { success: false, message: rcCheck.reason || 'Apple receipt verification failed.' },
+          { status: 402 }
+        )
+      }
+    }
+
+    if (paymentTransactionId) {
+      const existingSub: any = await db.collection('subscriptions').findOne({
+        paymentTransactionId,
+      })
+      if (existingSub) {
+        return NextResponse.json(
+          successResponse({
+            subscriptionId: existingSub._id.toString(),
+            planName: existingSub.planName,
+            planCode: existingSub.planCode,
+            postsAdded: existingSub.includedPosts || 0,
+            finalAmount: existingSub.finalPayable ?? 0,
+            discountApplied: existingSub.discountAmount ?? 0,
+            expiresAt: existingSub.expiresAt
+              ? new Date(existingSub.expiresAt).toISOString()
+              : undefined,
+            alreadyProcessed: true,
+            message: 'Subscription already activated for this transaction.',
+          }),
+          { status: 200 }
+        )
+      }
+    }
     const now = new Date()
     const expiresAt = new Date(now.getTime() + validityDays * 24 * 60 * 60 * 1000)
 
@@ -167,14 +138,7 @@ export async function POST(request: NextRequest) {
 
     // 4. Update coupon usage
     if (validatedCoupon) {
-      await db.collection('coupons').updateOne(
-        { _id: validatedCoupon._id },
-        {
-          $inc: { usedCount: 1 },
-          $push: { usedByUsers: auth.userId as any },
-          $set: { updatedAt: now },
-        }
-      )
+      await redeemCoupon(db, validatedCoupon._id, auth.userId)
     }
 
     // 5. Update user profile with post quota & plan status

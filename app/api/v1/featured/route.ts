@@ -70,6 +70,7 @@ export async function GET(request: NextRequest) {
 
           return {
             id: slot.userId || slot._id?.toString(),
+            userId: slot.userId,
             name,
             role: slot.role || user?.role || (isBiz ? 'business' : 'model'),
             avatarUrl: avatar,
@@ -124,6 +125,7 @@ export async function GET(request: NextRequest) {
 
           return {
             id: p.userId,
+            userId: p.userId,
             name:
               u?.fullName ||
               `${u?.firstName || ''} ${u?.lastName || ''}`.trim() ||
@@ -154,6 +156,7 @@ export async function GET(request: NextRequest) {
             (Array.isArray(b.portfolio) && b.portfolio.length > 0 ? b.portfolio[0] : null)
           return {
             id: b.userId,
+            userId: b.userId,
             name: b.companyName || 'Studio & Production',
             role: 'business',
             avatarUrl: avatar,
